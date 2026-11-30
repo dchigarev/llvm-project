@@ -22,6 +22,7 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/SCF/Transforms/Patterns.h"
+#include "mlir/Dialect/UB/IR/UBOps.h"
 #include "mlir/Dialect/Utils/IndexingUtils.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/Dialect/Vector/Transforms/LoweringPatterns.h"
@@ -1886,10 +1887,19 @@ class TruncfToXeVMPattern : public OpConversionPattern<arith::TruncFOp> {
 // result type could exceed the bitcast-shuffle lowering's 64-bit fragment
 // limit. Signed widening preserves the eventual signed interpretation of each
 // nibble; unsigned widening preserves its unsigned interpretation.
+//
+// Conversions to float of the matching signedness (`uitofp` for `extui`,
+// `sitofp` for `extsi`) also end a path: canonicalization folds
+// `uitofp(extui(x))` into `uitofp(x)`. Single-source `vector.shuffle` ops, as
+// left by vector linearization for slices, move data too; their second
+// operand must be the same value or a poison.
 template <typename ExtOp>
 class HoistI4ExtensionAboveLaneShuffle final : public OpRewritePattern<ExtOp> {
 public:
   using OpRewritePattern<ExtOp>::OpRewritePattern;
+  using ToFpOp =
+      std::conditional_t<std::is_same_v<ExtOp, arith::ExtUIOp>,
+                         arith::UIToFPOp, arith::SIToFPOp>;
 
   LogicalResult matchAndRewrite(ExtOp op,
                                 PatternRewriter &rewriter) const override {
@@ -1898,13 +1908,22 @@ public:
     if (!srcTy || !srcTy.getElementType().isInteger(4) || !dstTy ||
         dstTy.getElementTypeBitWidth() < 8)
       return failure();
+    return hoist(op.getIn(), rewriter);
+  }
 
+  static bool isPoison(Value v) {
+    return v.getDefiningOp<ub::PoisonOp>() || v.getDefiningOp<LLVM::PoisonOp>();
+  }
+
+  static LogicalResult hoist(Value in, PatternRewriter &rewriter) {
     auto isMover = [](Operation *def) {
+      if (auto shuffle = dyn_cast<vector::ShuffleOp>(def))
+        return shuffle.getV1() == shuffle.getV2() || isPoison(shuffle.getV2());
       return isa<vector::ShapeCastOp, vector::ExtractStridedSliceOp,
                  vector::ExtractOp, vector::BroadcastOp, vector::TransposeOp>(
           def);
     };
-    Value source = op.getIn();
+    Value source = in;
     while (Operation *def = source.getDefiningOp()) {
       if (isa<xegpu::LaneShuffleOp>(def))
         break;
@@ -1924,7 +1943,7 @@ public:
     // Validate every use before changing IR. Widening a shared fragment is
     // safe only when all paths end in extensions with the same signedness.
     SmallVector<Operation *> movers;
-    SmallVector<ExtOp> extensions;
+    SmallVector<Operation *> extensions;
     SmallPtrSet<Operation *, 16> visited;
     auto visit = [&](auto &&visit, Value value) -> LogicalResult {
       for (Operation *user : value.getUsers()) {
@@ -1935,6 +1954,10 @@ public:
           if (!type || type.getElementTypeBitWidth() < 8)
             return failure();
           extensions.push_back(ext);
+          continue;
+        }
+        if (isa<ToFpOp>(user)) {
+          extensions.push_back(user);
           continue;
         }
         if (!isMover(user) || user->getOperand(0) != value ||
@@ -1951,26 +1974,35 @@ public:
     rewriter.setInsertionPoint(shuffle);
     VectorType wideTy = fragmentTy.clone(rewriter.getI8Type());
     Value wide =
-        ExtOp::create(rewriter, op.getLoc(), wideTy, shuffle.getSource());
+        ExtOp::create(rewriter, shuffle.getLoc(), wideTy, shuffle.getSource());
     Value result = xegpu::LaneShuffleOp::create(
         rewriter, shuffle.getLoc(), wideTy, wide, shuffle.getMode());
     IRMapping mapping;
     mapping.map(shuffle.getResult(), result);
     for (Operation *mover : llvm::reverse(movers)) {
       rewriter.setInsertionPoint(mover);
+      // A poison operand of a shuffle gets the widened type.
+      for (Value operand : mover->getOperands()) {
+        if (mapping.contains(operand) || !isPoison(operand))
+          continue;
+        auto vecTy = cast<VectorType>(operand.getType());
+        mapping.map(operand,
+                    ub::PoisonOp::create(rewriter, mover->getLoc(),
+                                         vecTy.clone(rewriter.getI8Type())));
+      }
       Operation *clone = rewriter.clone(*mover, mapping);
       Type type = rewriter.getI8Type();
       if (auto vectorTy = dyn_cast<VectorType>(mover->getResult(0).getType()))
         type = vectorTy.clone(type);
       clone->getResult(0).setType(type);
     }
-    for (ExtOp ext : extensions) {
-      Value input = mapping.lookup(ext.getIn());
-      if (input.getType() == ext.getType())
+    for (Operation *ext : extensions) {
+      Value input = mapping.lookup(ext->getOperand(0));
+      if (input.getType() == ext->getResult(0).getType())
         rewriter.replaceOp(ext, input);
       else
         rewriter.modifyOpInPlace(ext,
-                                 [&] { ext.getInMutable().assign(input); });
+                                 [&] { ext->getOpOperand(0).assign(input); });
     }
     for (Operation *mover : movers)
       rewriter.eraseOp(mover);
@@ -2146,6 +2178,21 @@ public:
   }
 };
 
+// The same hoisting, anchored on a conversion of i4 to float.
+template <typename ExtOp, typename ToFpOp>
+class HoistI4ToFpAboveLaneShuffle final : public OpRewritePattern<ToFpOp> {
+public:
+  using OpRewritePattern<ToFpOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ToFpOp op,
+                                PatternRewriter &rewriter) const override {
+    auto srcTy = dyn_cast<VectorType>(op.getIn().getType());
+    if (!srcTy || !srcTy.getElementType().isInteger(4))
+      return failure();
+    return HoistI4ExtensionAboveLaneShuffle<ExtOp>::hoist(op.getIn(), rewriter);
+  }
+};
+
 // Lowers `xegpu.lane_shuffle` to `xevm.bitcast_shuffle`.
 //
 // `xevm.bitcast_shuffle` concatenates the components of its operand across the
@@ -2234,10 +2281,14 @@ struct ConvertXeGPUToXeVMPass
       patterns.add<HoistI4ExtensionAboveLaneShuffle<arith::ExtUIOp>,
                    HoistI4ExtensionAboveLaneShuffle<arith::ExtSIOp>,
                    ShuffleBeforeExtension<arith::ExtUIOp>,
-                   ShuffleBeforeExtension<arith::ExtSIOp>>(context);
+                   ShuffleBeforeExtension<arith::ExtSIOp>,
+                   HoistI4ToFpAboveLaneShuffle<arith::ExtUIOp, arith::UIToFPOp>,
+                   HoistI4ToFpAboveLaneShuffle<arith::ExtSIOp, arith::SIToFPOp>>(
+          context);
       SmallVector<Operation *> extensions;
       getOperation()->walk([&](Operation *op) {
-        if (isa<arith::ExtUIOp, arith::ExtSIOp>(op))
+        if (isa<arith::ExtUIOp, arith::ExtSIOp, arith::UIToFPOp,
+                arith::SIToFPOp>(op))
           extensions.push_back(op);
       });
       if (failed(

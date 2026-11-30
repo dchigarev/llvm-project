@@ -252,3 +252,28 @@ gpu.func @extsi_from_i16(%a: vector<1xi16>) -> vector<4xi32> {
   gpu.return %res : vector<4xi32>
 }
 }
+
+// -----
+
+// A conversion to float also ends a path (canonicalization folds
+// uitofp(extui(x)) into uitofp(x)), and vector linearization leaves slices as
+// single-source vector.shuffle ops with a poison second operand.
+gpu.module @test {
+// CHECK-LABEL: gpu.func @unpack_shuffle_uitofp
+// CHECK-SAME: %[[SRC:.*]]: vector<1xi8>
+gpu.func @unpack_shuffle_uitofp(%a: vector<1xi8>) -> (vector<1xf16>, vector<1xf16>) {
+  // CHECK: xevm.bitcast_shuffle
+  // CHECK: vector.shuffle {{.*}} [0] : vector<2xi8>, vector<2xi8>
+  // CHECK: vector.shuffle {{.*}} [1] : vector<2xi8>, vector<2xi8>
+  // CHECK: arith.uitofp {{.*}} : vector<1xi8> to vector<1xf16>
+  // CHECK: arith.uitofp {{.*}} : vector<1xi8> to vector<1xf16>
+  %p = ub.poison : vector<2xi4>
+  %nibbles = vector.bitcast %a : vector<1xi8> to vector<2xi4>
+  %shuffled = xegpu.lane_shuffle %nibbles unpack : vector<2xi4>
+  %lo = vector.shuffle %shuffled, %p [0] : vector<2xi4>, vector<2xi4>
+  %hi = vector.shuffle %shuffled, %p [1] : vector<2xi4>, vector<2xi4>
+  %flo = arith.uitofp %lo : vector<1xi4> to vector<1xf16>
+  %fhi = arith.uitofp %hi : vector<1xi4> to vector<1xf16>
+  gpu.return %flo, %fhi : vector<1xf16>, vector<1xf16>
+}
+}
