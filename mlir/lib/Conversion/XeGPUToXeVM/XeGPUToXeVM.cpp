@@ -552,6 +552,9 @@ class LoadStorePrefetchNdToXeVMPattern : public OpConversionPattern<OpType> {
     uint64_t wScaleFactor = 1;
     // Set for a one-row sub byte load that is lowered to a 1D block read.
     bool useBlockLoad1D = false;
+    // Set for a one-row sub byte load of half a byte per lane (16 x i4 = 8
+    // bytes), lowered to a uniform 8-byte load and a per-lane nibble extract.
+    bool useUniformLoad8B = false;
 
     if (!isSubByte && (elemBitSize % 8 != 0))
       return rewriter.notifyMatchFailure(
@@ -607,6 +610,26 @@ class LoadStorePrefetchNdToXeVMPattern : public OpConversionPattern<OpType> {
           tileW = executionSize;
           wScaleFactor = subByteFactor;
           useBlockLoad1D = true;
+        } else if (tdescTy.getDimSize(tileRank - 2) == 1 &&
+                   tileW == executionSize && elemBitSize == 4) {
+          // A one-row tile with half a byte per lane, such as the row of
+          // per-column zero points of a 16-column subgroup tile: 8 bytes, too
+          // short for a 1D block read of one byte per lane (16 bytes) or a 2D
+          // block load (rows of 32 bytes). All lanes load the same 8 bytes
+          // (a uniform load) and lane i keeps nibble i.
+          if (tdescTy.getBoundaryCheck() || tdescTy.getArrayLength() != 1 ||
+              op.getTranspose())
+            return rewriter.notifyMatchFailure(
+                op, "A half-byte-per-lane sub byte load needs a single block, "
+                    "no transpose and no boundary check.");
+          if (cast<VectorType>(op.getValue().getType()).getNumElements() != 1)
+            return rewriter.notifyMatchFailure(
+                op, "A half-byte-per-lane sub byte load needs one element per "
+                    "lane.");
+          elemType = rewriter.getIntegerType(8);
+          tileW = executionSize / subByteFactor;
+          wScaleFactor = subByteFactor;
+          useUniformLoad8B = true;
         }
       }
       // If not handled by the cases above, handle other cases.
@@ -702,6 +725,41 @@ class LoadStorePrefetchNdToXeVMPattern : public OpConversionPattern<OpType> {
       // Get vblocks from the tensor descriptor type.
       int32_t vblocks = tdescTy.getArrayLength();
       if constexpr (std::is_same_v<OpType, xegpu::LoadNdOp>) {
+        if (useUniformLoad8B) {
+          // offsetH counts rows; the pitch and offsetW are in bytes here. The
+          // row of 8 bytes starts at basePtr + offsetH * pitch + offsetW; the
+          // load needs it 8 byte aligned.
+          Type i64Ty = rewriter.getI64Type();
+          Value rowOffset = arith::MulIOp::create(
+              rewriter, loc,
+              arith::ExtSIOp::create(rewriter, loc, i64Ty, offsetH),
+              arith::ExtSIOp::create(rewriter, loc, i64Ty, basePitchBytes));
+          Value byteOffset = arith::AddIOp::create(
+              rewriter, loc, rowOffset,
+              arith::ExtSIOp::create(rewriter, loc, i64Ty, offsetW));
+          Value addr =
+              arith::AddIOp::create(rewriter, loc, basePtr, byteOffset);
+          Value ptr =
+              LLVM::IntToPtrOp::create(rewriter, loc, ptrTypeLLVM, addr);
+          Value row = LLVM::LoadOp::create(rewriter, loc, i64Ty, ptr,
+                                           /*alignment=*/8);
+          Value lane = gpu::LaneIdOp::create(rewriter, loc, /*upperBound=*/
+                                             mlir::IntegerAttr());
+          lane = arith::IndexCastUIOp::create(rewriter, loc, i64Ty, lane);
+          Value shift = arith::ShLIOp::create(
+              rewriter, loc, lane,
+              arith::ConstantIntOp::create(rewriter, loc, i64Ty, 2));
+          Value nib = arith::ShRUIOp::create(rewriter, loc, row, shift);
+          Type i4Ty = rewriter.getIntegerType(4);
+          nib = arith::TruncIOp::create(rewriter, loc, i4Ty, nib);
+          VectorType dstVecTy = cast<VectorType>(op.getValue().getType());
+          Value result = vector::FromElementsOp::create(
+              rewriter, loc, VectorType::get(1, i4Ty), nib);
+          if (dstVecTy.getElementType() != i4Ty)
+            result = vector::BitCastOp::create(rewriter, loc, dstVecTy, result);
+          rewriter.replaceOp(op, result);
+          return success();
+        }
         if (useBlockLoad1D) {
           // offsetH counts rows. The pitch and offsetW are in bytes here.
           // Lane i reads byte i of the row at basePtr + offsetH * pitch +
